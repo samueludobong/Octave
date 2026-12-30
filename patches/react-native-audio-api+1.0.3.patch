@@ -1,0 +1,520 @@
+diff --git a/node_modules/react-native-audio-api/common/cpp/audioapi/dsp/WsolaTimeStretcher.h b/node_modules/react-native-audio-api/common/cpp/audioapi/dsp/WsolaTimeStretcher.h
+index 8272f9d..caa7c37 100644
+--- a/node_modules/react-native-audio-api/common/cpp/audioapi/dsp/WsolaTimeStretcher.h
++++ b/node_modules/react-native-audio-api/common/cpp/audioapi/dsp/WsolaTimeStretcher.h
+@@ -3,6 +3,7 @@
+ #include <audioapi/utils/AudioBuffer.hpp>
+ 
+ #include <cstddef>
++#include <memory>
+ #include <vector>
+ 
+ namespace audioapi {
+@@ -111,4 +112,32 @@ class WsolaTimeStretcher {
+   void compactInputQueue(size_t synthesisFramesToRemove, float playbackRate);
+ };
+ 
++/// @brief Octave patch: Apple's time and pitch audio unit, which suits full mixes much better than
++/// WSOLA's speech-sized windows. Unavailable on other platforms, where WSOLA is still used.
++class AppleTimePitch {
++ public:
++  /// Input to keep queued: the unit asks for uneven amounts, up to about 700 frames ahead.
++  static constexpr size_t LEAD_FRAMES = 1024;
++
++  AppleTimePitch();
++  ~AppleTimePitch();
++
++  /// @note Allocates, so not on the audio thread.
++  void configure(size_t channels, float sampleRate);
++  [[nodiscard]] bool isReady() const {
++    return impl_ != nullptr;
++  }
++  void reset();
++  void setSpeedAndPitch(float rate, float cents);
++  void push(const DSPAudioBuffer &input, size_t frames);
++  void render(DSPAudioBuffer &output, size_t frames);
++  [[nodiscard]] size_t bufferedFrames() const;
++  /// @brief Delay between input and output, in output frames at the current speed.
++  [[nodiscard]] double latencyFrames() const;
++
++ private:
++  struct Impl;
++  std::unique_ptr<Impl> impl_;
++};
++
+ } // namespace audioapi
+diff --git a/node_modules/react-native-audio-api/common/cpp/audioapi/dsp/WsolaTimeStretcher.cpp b/node_modules/react-native-audio-api/common/cpp/audioapi/dsp/WsolaTimeStretcher.cpp
+index 0b005bb..5164f04 100644
+--- a/node_modules/react-native-audio-api/common/cpp/audioapi/dsp/WsolaTimeStretcher.cpp
++++ b/node_modules/react-native-audio-api/common/cpp/audioapi/dsp/WsolaTimeStretcher.cpp
+@@ -5,8 +5,13 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <limits>
++#include <memory>
+ #include <vector>
+ 
++#ifdef __APPLE__
++#include <AudioToolbox/AudioToolbox.h>
++#endif
++
+ namespace audioapi {
+ namespace {
+ 
+@@ -458,4 +463,216 @@ void WsolaTimeStretcher::compactInputQueue(size_t synthesisFramesToRemove, float
+   }
+ }
+ 
++#ifdef __APPLE__
++
++struct AppleTimePitch::Impl {
++  static constexpr size_t QUEUE_FRAMES = 8192;
++
++  AudioUnit unit = nullptr;
++  size_t channels = 0;
++  double sampleRate = 0.0;
++  float rate = 1.0f;
++  float cents = 0.0f;
++  double sampleTime = 0.0;
++  double latency = 0.0;
++
++  std::vector<std::vector<float>> queue;
++  size_t readIndex = 0;
++  size_t queued = 0;
++  std::vector<char> bufferListStorage;
++
++  ~Impl() {
++    if (unit != nullptr) {
++      AudioUnitUninitialize(unit);
++      AudioComponentInstanceDispose(unit);
++    }
++  }
++
++  static OSStatus provideInput(
++      void *context,
++      AudioUnitRenderActionFlags * /*flags*/,
++      const AudioTimeStamp * /*time*/,
++      UInt32 /*bus*/,
++      UInt32 frames,
++      AudioBufferList *data) {
++    auto *self = static_cast<Impl *>(context);
++    const size_t available = std::min(static_cast<size_t>(frames), self->queued);
++    for (UInt32 channel = 0; channel < data->mNumberBuffers; ++channel) {
++      auto *destination = static_cast<float *>(data->mBuffers[channel].mData);
++      const auto &source = self->queue[std::min<size_t>(channel, self->channels - 1)];
++      for (size_t i = 0; i < available; ++i) {
++        destination[i] = source[(self->readIndex + i) % QUEUE_FRAMES];
++      }
++      std::fill(destination + available, destination + frames, 0.0f);
++    }
++    self->readIndex = (self->readIndex + available) % QUEUE_FRAMES;
++    self->queued -= available;
++    return noErr;
++  }
++
++  bool open(size_t channelCount, float rateHz) {
++    channels = channelCount;
++    sampleRate = rateHz;
++    queue.assign(channels, std::vector<float>(QUEUE_FRAMES, 0.0f));
++    bufferListStorage.resize(
++        offsetof(AudioBufferList, mBuffers) + channels * sizeof(::AudioBuffer));
++
++    const AudioComponentDescription description{
++        .componentType = kAudioUnitType_FormatConverter,
++        .componentSubType = kAudioUnitSubType_NewTimePitch,
++        .componentManufacturer = kAudioUnitManufacturer_Apple,
++        .componentFlags = 0,
++        .componentFlagsMask = 0};
++    AudioComponent component = AudioComponentFindNext(nullptr, &description);
++    if (component == nullptr || AudioComponentInstanceNew(component, &unit) != noErr) {
++      return false;
++    }
++
++    const AudioStreamBasicDescription format{
++        .mSampleRate = sampleRate,
++        .mFormatID = kAudioFormatLinearPCM,
++        .mFormatFlags = static_cast<AudioFormatFlags>(kAudioFormatFlagsNativeFloatPacked) |
++            static_cast<AudioFormatFlags>(kAudioFormatFlagIsNonInterleaved),
++        .mBytesPerPacket = sizeof(float),
++        .mFramesPerPacket = 1,
++        .mBytesPerFrame = sizeof(float),
++        .mChannelsPerFrame = static_cast<UInt32>(channels),
++        .mBitsPerChannel = 32,
++        .mReserved = 0};
++    const AURenderCallbackStruct callback{.inputProc = provideInput, .inputProcRefCon = this};
++    const UInt32 maxFrames = RENDER_QUANTUM_SIZE;
++    const auto set = [this](
++                         AudioUnitPropertyID id,
++                         AudioUnitScope scope,
++                         const void *value,
++                         UInt32 size) {
++      return AudioUnitSetProperty(unit, id, scope, 0, value, size) == noErr;
++    };
++    return set(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, &format, sizeof(format)) &&
++        set(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, &format, sizeof(format)) &&
++        set(kAudioUnitProperty_SetRenderCallback,
++            kAudioUnitScope_Input,
++            &callback,
++            sizeof(callback)) &&
++        set(kAudioUnitProperty_MaximumFramesPerSlice,
++            kAudioUnitScope_Global,
++            &maxFrames,
++            sizeof(maxFrames)) &&
++        AudioUnitInitialize(unit) == noErr;
++  }
++
++  void updateLatency() {
++    Float64 seconds = 0.0;
++    UInt32 size = sizeof(seconds);
++    if (AudioUnitGetProperty(
++            unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &seconds, &size) ==
++        noErr) {
++      latency = seconds * sampleRate;
++    }
++  }
++};
++
++AppleTimePitch::AppleTimePitch() = default;
++AppleTimePitch::~AppleTimePitch() = default;
++
++void AppleTimePitch::configure(size_t channels, float sampleRate) {
++  impl_ = nullptr;
++  if (channels == 0 || sampleRate <= 0.0f) {
++    return;
++  }
++  auto impl = std::make_unique<Impl>();
++  if (impl->open(channels, sampleRate)) {
++    impl->updateLatency();
++    impl_ = std::move(impl);
++  }
++}
++
++void AppleTimePitch::reset() {
++  AudioUnitReset(impl_->unit, kAudioUnitScope_Global, 0);
++  impl_->readIndex = 0;
++  impl_->queued = 0;
++  impl_->sampleTime = 0.0;
++}
++
++void AppleTimePitch::setSpeedAndPitch(float rate, float cents) {
++  if (rate == impl_->rate && cents == impl_->cents) {
++    return;
++  }
++  impl_->rate = rate;
++  impl_->cents = cents;
++  AudioUnitSetParameter(
++      impl_->unit, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, rate, 0);
++  AudioUnitSetParameter(
++      impl_->unit, kNewTimePitchParam_Pitch, kAudioUnitScope_Global, 0, cents, 0);
++  impl_->updateLatency();
++}
++
++void AppleTimePitch::push(const DSPAudioBuffer &input, size_t frames) {
++  const size_t count = std::min(frames, Impl::QUEUE_FRAMES - impl_->queued);
++  const size_t writeIndex = impl_->readIndex + impl_->queued;
++  for (size_t channel = 0; channel < impl_->channels; ++channel) {
++    const float *source = input.getChannel(channel)->begin();
++    auto &destination = impl_->queue[channel];
++    for (size_t i = 0; i < count; ++i) {
++      destination[(writeIndex + i) % Impl::QUEUE_FRAMES] = source[i];
++    }
++  }
++  impl_->queued += count;
++}
++
++void AppleTimePitch::render(DSPAudioBuffer &output, size_t frames) {
++  auto *list = reinterpret_cast<AudioBufferList *>(impl_->bufferListStorage.data());
++  list->mNumberBuffers = static_cast<UInt32>(impl_->channels);
++  for (size_t channel = 0; channel < impl_->channels; ++channel) {
++    list->mBuffers[channel] = ::AudioBuffer{
++        .mNumberChannels = 1,
++        .mDataByteSize = static_cast<UInt32>(frames * sizeof(float)),
++        .mData = output.getChannel(channel)->begin()};
++  }
++  AudioTimeStamp time{};
++  time.mFlags = kAudioTimeStampSampleTimeValid;
++  time.mSampleTime = impl_->sampleTime;
++  AudioUnitRenderActionFlags flags = 0;
++  if (AudioUnitRender(impl_->unit, &flags, &time, 0, static_cast<UInt32>(frames), list) != noErr) {
++    output.zero();
++    return;
++  }
++  // The unit may answer with buffers of its own instead of filling the ones it was given.
++  for (size_t channel = 0; channel < impl_->channels; ++channel) {
++    float *destination = output.getChannel(channel)->begin();
++    const auto *rendered = static_cast<const float *>(list->mBuffers[channel].mData);
++    if (rendered != destination) {
++      std::copy_n(rendered, frames, destination);
++    }
++  }
++  impl_->sampleTime += static_cast<double>(frames);
++}
++
++size_t AppleTimePitch::bufferedFrames() const {
++  return impl_->queued;
++}
++
++double AppleTimePitch::latencyFrames() const {
++  return impl_->latency;
++}
++
++#else
++
++struct AppleTimePitch::Impl {};
++AppleTimePitch::AppleTimePitch() = default;
++AppleTimePitch::~AppleTimePitch() = default;
++void AppleTimePitch::configure(size_t, float) {}
++void AppleTimePitch::reset() {}
++void AppleTimePitch::setSpeedAndPitch(float, float) {}
++void AppleTimePitch::push(const DSPAudioBuffer &, size_t) {}
++void AppleTimePitch::render(DSPAudioBuffer &, size_t) {}
++size_t AppleTimePitch::bufferedFrames() const {
++  return 0;
++}
++double AppleTimePitch::latencyFrames() const {
++  return 0.0;
++}
++
++#endif
++
+ } // namespace audioapi
+diff --git a/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferBaseSourceNode.h b/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferBaseSourceNode.h
+index 0b745e2..ed26b00 100644
+--- a/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferBaseSourceNode.h
++++ b/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferBaseSourceNode.h
+@@ -71,11 +71,26 @@ class AudioBufferBaseSourceNode : public AudioScheduledSourceNode {
+   /// @brief Reacts to where the processor stopped, once `vReadIndex_` has caught up with it.
+   virtual void onBufferProcessed() = 0;
+ 
++  /// @brief Octave patch: whether `readIndexBehind()` works, which AppleTimePitch relies on.
++  virtual bool canReadBehind() const {
++    return false;
++  }
++
++  /// @brief Where the read index was `frames` ago, following the loop but not going before the start.
++  virtual double readIndexBehind(double /*frames*/) const {
++    return vReadIndex_;
++  }
++
+  private:
+   // pitch correction parameters
+   // late init to avoid unnecessary allocation when pitch correction is not used.
+   const bool pitchCorrection_;
+   WsolaTimeStretcher wsolaStretcher_;
++  AppleTimePitch timePitch_;
++  bool usesTimePitch_ = false;
++  /// Silence queued since the source ran dry, and how much is needed to play out what's left.
++  bool timePitchRanDry_ = false;
++  double timePitchSilence_ = 0.0;
+   std::shared_ptr<DSPAudioBuffer> playbackRateBuffer_;
+   /// Silence still owed to the stretcher after the source runs dry, so the audio it
+   /// buffers is played out instead of being cut off with the last real sample. This
+@@ -95,6 +110,16 @@ class AudioBufferBaseSourceNode : public AudioScheduledSourceNode {
+       int framesToProcess,
+       double time);
+ 
++  void processWithTimePitch(
++      const std::shared_ptr<DSPAudioBuffer> &processingBuffer,
++      int framesToProcess,
++      float rate,
++      float cents);
++  void fillTimePitch();
++  /// @brief How far reading is ahead of what's being heard, in source frames.
++  [[nodiscard]] double timePitchFramesAhead(float rate) const;
++  void leaveTimePitch();
++
+   void processWithoutPitchCorrection(
+       const std::shared_ptr<DSPAudioBuffer> &processingBuffer,
+       int framesToProcess,
+diff --git a/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferBaseSourceNode.cpp b/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferBaseSourceNode.cpp
+index 4fde627..ffc954a 100644
+--- a/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferBaseSourceNode.cpp
++++ b/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferBaseSourceNode.cpp
+@@ -48,6 +48,9 @@ void AudioBufferBaseSourceNode::initStretch(
+     size_t channelCount,
+     float sampleRate,
+     const std::shared_ptr<DSPAudioBuffer> &playbackRateBuffer) {
++  if (canReadBehind()) {
++    timePitch_.configure(channelCount, sampleRate);
++  }
+   wsolaStretcher_.configure(channelCount, sampleRate);
+   playbackRateBuffer_ = playbackRateBuffer;
+   stretchTailFramesLeft_ = WsolaTimeStretcher::latencyTailFrames(sampleRate);
+@@ -96,6 +99,7 @@ void AudioBufferBaseSourceNode::processNode(int framesToProcess) {
+   if (pitchCorrection_ && computedPlaybackRateParam_->processKRateParam(time) != 1.0f) {
+     processWithPitchCorrection(audioBuffer_, framesToProcess, time);
+   } else {
++    leaveTimePitch();
+     processWithoutPitchCorrection(audioBuffer_, framesToProcess, time);
+   }
+ 
+@@ -122,6 +126,12 @@ void AudioBufferBaseSourceNode::processWithPitchCorrection(
+       -WsolaTimeStretcher::MAX_PLAYBACK_RATE,
+       WsolaTimeStretcher::MAX_PLAYBACK_RATE);
+ 
++  if (timePitch_.isReady() && rate > 0.0f) {
++    processWithTimePitch(
++        processingBuffer, framesToProcess, rate, detuneParam_->processKRateParam(time));
++    return;
++  }
++
+   const int framesNeededToStretch =
+       std::max(1, static_cast<int>(std::ceil(rate * framesToProcess)));
+ 
+@@ -172,6 +182,98 @@ void AudioBufferBaseSourceNode::processWithPitchCorrection(
+   }
+ }
+ 
++void AudioBufferBaseSourceNode::processWithTimePitch(
++    const std::shared_ptr<DSPAudioBuffer> &processingBuffer,
++    int framesToProcess,
++    float rate,
++    float cents) {
++  std::shared_ptr<BaseAudioContext> context = context_.lock();
++  size_t startOffset = 0;
++  size_t offsetLength = 0;
++  updatePlaybackInfo(
++      processingBuffer,
++      framesToProcess,
++      startOffset,
++      offsetLength,
++      context->getSampleRate(),
++      context->getCurrentSampleFrame());
++
++  if (!isPlaying() && !isStopScheduled()) {
++    processingBuffer->zero();
++    return;
++  }
++  const bool stopTimeReached = isStopScheduled();
++  const auto frames = static_cast<size_t>(framesToProcess);
++
++  timePitch_.setSpeedAndPitch(rate, cents);
++  if (!usesTimePitch_) {
++    usesTimePitch_ = true;
++    timePitchRanDry_ = false;
++    timePitchSilence_ = 0.0;
++    timePitch_.reset();
++
++    // Runs the unit through its delay now, starting a little before the current position, so the
++    // sound carries on from here without a gap.
++    constexpr double PREROLL_FRAMES = 4096.0;
++    const double position = vReadIndex_;
++    const double prerollIndex = readIndexBehind(PREROLL_FRAMES);
++    const double preroll = prerollIndex <= position ? position - prerollIndex : PREROLL_FRAMES;
++    vReadIndex_ = prerollIndex;
++    const double skipped = timePitch_.latencyFrames() + preroll / rate;
++    for (double rendered = 0.0; rendered + static_cast<double>(frames) <= skipped;
++         rendered += static_cast<double>(frames)) {
++      fillTimePitch();
++      timePitch_.render(*processingBuffer, frames);
++    }
++  }
++
++  fillTimePitch();
++  timePitch_.render(*processingBuffer, frames);
++
++  if (stopTimeReached || (timePitchRanDry_ && timePitchFramesAhead(rate) <= 0.0)) {
++    playbackState_ = PlaybackState::STOP_SCHEDULED;
++  }
++
++  if (isPlaying()) {
++    positionChanged_.advance(
++        RENDER_QUANTUM_SIZE,
++        readIndexBehind(timePitchFramesAhead(rate)) / context->getSampleRate());
++  }
++}
++
++void AudioBufferBaseSourceNode::fillTimePitch() {
++  const size_t chunk = playbackRateBuffer_->getSize();
++  while (timePitch_.bufferedFrames() < AppleTimePitch::LEAD_FRAMES) {
++    playbackRateBuffer_->zero();
++    if (timePitchRanDry_) {
++      timePitchSilence_ += static_cast<double>(chunk);
++    } else {
++      const auto state = playbackState_;
++      runBufferProcessor(*playbackRateBuffer_, 0, chunk, 1.0f, false);
++      if (state == PlaybackState::PLAYING && isStopScheduled()) {
++        // The end has been read but not heard yet, so carry on with silence until it has.
++        timePitchRanDry_ = true;
++        playbackState_ = PlaybackState::PLAYING;
++      }
++    }
++    timePitch_.push(*playbackRateBuffer_, chunk);
++  }
++}
++
++double AudioBufferBaseSourceNode::timePitchFramesAhead(float rate) const {
++  const double ahead = static_cast<double>(timePitch_.bufferedFrames()) +
++      timePitch_.latencyFrames() * rate - timePitchSilence_;
++  return std::max(ahead, 0.0);
++}
++
++void AudioBufferBaseSourceNode::leaveTimePitch() {
++  if (!usesTimePitch_) {
++    return;
++  }
++  usesTimePitch_ = false;
++  vReadIndex_ = readIndexBehind(timePitchFramesAhead(1.0f));
++}
++
+ void AudioBufferBaseSourceNode::processWithoutPitchCorrection(
+     const std::shared_ptr<DSPAudioBuffer> &processingBuffer,
+     int framesToProcess,
+diff --git a/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferSourceNode.h b/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferSourceNode.h
+index 880177f..0fe5cfb 100644
+--- a/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferSourceNode.h
++++ b/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferSourceNode.h
+@@ -57,6 +57,12 @@ class AudioBufferSourceNode : public AudioBufferBaseSourceNode {
+ 
+   void onBufferProcessed() final;
+ 
++  bool canReadBehind() const final {
++    return true;
++  }
++
++  double readIndexBehind(double frames) const final;
++
+  private:
+   // Looping related properties
+   bool loop_;
+@@ -79,7 +85,7 @@ class AudioBufferSourceNode : public AudioBufferBaseSourceNode {
+   void sendOnLoopEndedEvent();
+ 
+   double getVirtualStartFrame(float sampleRate) const;
+-  double getVirtualEndFrame(float sampleRate);
++  double getVirtualEndFrame(float sampleRate) const;
+ 
+   std::unique_ptr<SingleBufferProcessor> processor_;
+ };
+diff --git a/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferSourceNode.cpp b/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferSourceNode.cpp
+index 4c6180a..e18fe40 100644
+--- a/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferSourceNode.cpp
++++ b/node_modules/react-native-audio-api/common/cpp/audioapi/core/sources/AudioBufferSourceNode.cpp
+@@ -164,12 +164,26 @@ void AudioBufferSourceNode::onBufferProcessed() {
+   }
+ }
+ 
++double AudioBufferSourceNode::readIndexBehind(double frames) const {
++  const float sampleRate = buffer_->getSampleRate();
++  const double start = getVirtualStartFrame(sampleRate);
++  const double index = vReadIndex_ - frames;
++  if (index >= start || vReadIndex_ < start) {
++    return std::max(index, 0.0);
++  }
++  if (!loop_) {
++    return start;
++  }
++  const double end = getVirtualEndFrame(sampleRate);
++  return std::max(end - std::fmod(start - index, std::max(end - start, 1.0)), start);
++}
++
+ double AudioBufferSourceNode::getVirtualStartFrame(float sampleRate) const {
+   auto loopStartFrame = loopStart_ * sampleRate;
+   return loop_ && loopStartFrame >= 0 && loopStart_ < loopEnd_ ? loopStartFrame : 0.0;
+ }
+ 
+-double AudioBufferSourceNode::getVirtualEndFrame(float sampleRate) {
++double AudioBufferSourceNode::getVirtualEndFrame(float sampleRate) const {
+   auto inputBufferLength = static_cast<double>(buffer_->getSize());
+   auto loopEndFrame = loopEnd_ * sampleRate;
+ 

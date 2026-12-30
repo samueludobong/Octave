@@ -3,36 +3,64 @@
     "name": "Octave",
     "slug": "Octave",
     "version": "1.0.0",
-    "orientation": "portrait",
-    "icon": "./assets/images/icon.png",
+    "orientation": "default",
+    "icon": "./assets/images/brand/icon.png",
     "scheme": "octave",
-    "userInterfaceStyle": "automatic",
+    "userInterfaceStyle": "dark",
     "ios": {
-      "icon": "./assets/expo.icon"
+      "bundleIdentifier": "com.anonymous.octave"
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
-        "backgroundImage": "./assets/images/android-icon-background.png",
-        "monochromeImage": "./assets/images/android-icon-monochrome.png"
+        "backgroundColor": "#DB0F40",
+        "foregroundImage": "./assets/images/brand/android-icon-foreground.png",
+        "backgroundImage": "./assets/images/brand/android-icon-background.png",
+        "monochromeImage": "./assets/images/brand/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "blockedPermissions": ["android.permission.CAMERA", "android.permission.RECORD_AUDIO"]
     },
     "web": {
       "output": "server",
-      "favicon": "./assets/images/favicon.png"
+      "favicon": "./assets/images/brand/favicon.png"
     },
     "plugins": [
       "expo-router",
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
-          "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "backgroundColor": "#000000",
+          "image": "./assets/images/brand/splash-logo.png",
+          "imageWidth": 128
         }
-      ]
+      ],
+      "react-native-audio-api",
+      [
+        "expo-sharing",
+        {
+          "ios": {
+            "enabled": true,
+            "activationRule": "SUBQUERY(extensionItems, $item, $item.attachments.@count > 0 AND SUBQUERY($item.attachments, $file, ANY $file.registeredTypeIdentifiers UTI-CONFORMS-TO \"public.audio\" OR ANY $file.registeredTypeIdentifiers UTI-CONFORMS-TO \"public.movie\").@count == $item.attachments.@count).@count == extensionItems.@count"
+          },
+          "android": {
+            "enabled": true,
+            "singleShareMimeTypes": [
+              "audio/*"
+            ],
+            "multipleShareMimeTypes": [
+              "audio/*"
+            ]
+          }
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Octave uses the pictures you pick as artwork for your songs."
+        }
+      ],
+      "./plugins/with-share-name",
+      "expo-iap"
     ],
     "experiments": {
       "typedRoutes": true,
